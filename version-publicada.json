@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "version": "2026-12-04",
+  "productCount": 2106,
+  "useCount": 64259,
+  "productsPath": "v-2026-12-04-1a65ab3607637b95/productos.json",
+  "source": "https://servicio.mapa.gob.es/regfiweb/Productos/Index",
+  "copySource": "https://fito.nuvolastudiogroup.com/datos/",
+  "sha256Products": "bc0a05184e168c2a58dec8dac125d22a95764576dc377169b80b88cce1f65436",
+  "sha256Uses": "da30b36f5daf5d57a72f23f9ae8f36eca9d56641a9ad79896470970a32fc1f6c"
+}
