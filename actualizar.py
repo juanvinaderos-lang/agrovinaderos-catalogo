@@ -30,7 +30,48 @@ def fetch(name):
 def verify(data,checks,name):
     m=re.search(r'^([0-9a-f]{64})\s+\*?'+re.escape(name)+r'\s*$',checks,re.M|re.I)
     if not m or hashlib.sha256(data).hexdigest()!=m.group(1).lower(): raise ValueError('SHA-256 incorrecto: '+name)
-def build(products,uses,checks,out,min_products=1000,min_uses=10000):
+ALIAS_URL='https://www.mapa.gob.es/dam/mapa/contenido/agricultura/temas/sanidad-vegetal/medios-de-defensa-fitosanitaria/registro-productos-fitosanitarios/dc_web.pdf'
+def iso_date(s):
+    return datetime.datetime.strptime(s.strip(),'%d/%m/%Y').date().isoformat()
+def parse_alias_pdf(data,min_rows=1000):
+    import pdfplumber
+    if not data.startswith(b'%PDF'): raise ValueError('MAPA no devolvió un PDF')
+    rows=[]; dates=set()
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            tables=page.extract_tables()
+            count=0
+            for table in tables:
+                for cells in table:
+                    cells=[' '.join((v or '').split()) for v in cells]
+                    if len(cells)!=6:
+                        if any(re.fullmatch(r'(?:ES-)?\d{4,6}',v,re.I) for v in cells): raise ValueError('Fila de denominaciones irregular')
+                        continue
+                    reg,ref,company,name,accepted,notes=cells
+                    if 'registro' in norm(reg) and 'denominacion' in norm(name):
+                        d=re.search(r'\d{2}/\d{2}/\d{4}',name)
+                        if d: dates.add(iso_date(d.group()))
+                        continue
+                    if not any(cells): continue
+                    if not re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I) or not all([ref,company,name,accepted]): raise ValueError(f'Fila de denominación no reconocida, página {page.page_number}: {cells}')
+                    row=dict(registration=reg,referenceName=ref,company=company,name=name,accepted=iso_date(accepted),notes=notes,page=page.page_number)
+                    for key,pattern in [('saleUntil',r'P\s*V/D\s*:\s*(\d{2}/\d{2}/\d{4})'),('useUntil',r'P\s*U/A/E\s*:\s*(\d{2}/\d{2}/\d{4})')]:
+                        match=re.search(pattern,notes,re.I)
+                        if match: row[key]=iso_date(match.group(1))
+                    rows.append(row);count+=1
+            if not count: raise ValueError(f'No se extrajeron denominaciones de página {page.page_number}')
+    if len(rows)<min_rows or len(dates)!=1: raise ValueError('Listado de denominaciones incompleto o fecha ambigua')
+    version=dates.pop()
+    if any(r['accepted']>version for r in rows): raise ValueError('Aceptación posterior a la versión del PDF')
+    return version,rows
+
+def fetch_aliases():
+    req=urllib.request.Request(ALIAS_URL,headers={'User-Agent':'AGROVINADEROS-Catalogo/4.7','Accept':'application/pdf'})
+    with urllib.request.urlopen(req,timeout=90) as r: data=r.read(40*1024*1024+1)
+    if len(data)>40*1024*1024: raise ValueError('PDF demasiado grande')
+    return data
+
+def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=None,min_aliases=1000):
     verify(products,checks,'productos.csv');verify(uses,checks,'usos.csv')
     m=re.search(r'fichero del MAPA del (\d{4}-\d{2}-\d{2})',checks)
     if not m: raise ValueError('No consta fecha oficial en SHA256SUMS')
@@ -39,15 +80,29 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000):
     if len(pp)<min_products or len(uu)<min_uses: raise ValueError('Catálogo incompleto: '+str((len(pp),len(uu))))
     records=[make_product(r,version) for r in pp]
     if any(not r.get('name') or not r.get('registration') for r in records): raise ValueError('Faltan nombre/registro; revisar encabezados: '+str(list(pp[0])))
+    alias_version,aliases=parse_alias_pdf(alias_pdf,min_aliases) if alias_pdf is not None else ('',[])
+    if alias_version and abs((datetime.date.fromisoformat(version)-datetime.date.fromisoformat(alias_version)).days)>14: raise ValueError('Fechas del PDF y registro demasiado alejadas')
+    alias_map={}
+    for a in aliases: alias_map.setdefault(norm(a['registration']),[]).append(a)
+    # Remove identical rows, never merge differences in regulatory fields.
+    records=list({json.dumps(r,sort_keys=True,ensure_ascii=False):r for r in records}.values())
+    for r in records:
+        r['commonNames']=alias_map.get(norm(r['registration']),[])
+        r['commonNamesDate']=alias_version
     ids={norm(r['registration']) for r in records}
     grouped={}
     for r in uu:
         k=norm(reg(r))
         if not k or k not in ids: raise ValueError('Uso sin registro de producto reconocido; revisar origen')
         grouped.setdefault(k,[]).append(r)
+    # Make unmatched denominations searchable without inferring authorization or uses.
+    for k, entries in alias_map.items():
+        if k not in ids:
+            first=entries[0]
+            records.append(dict(name=first['referenceName'],registration=first['registration'],authorizationStatus='Sin ficha de referencia en la copia',commonNames=entries,commonNamesDate=alias_version,sourceDate=alias_version,sourceUrl=ALIAS_URL,raw={'aviso':'Denominación sin ficha de referencia en la copia; consultar MAPA'}))
     out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
     # One immutable, version-specific directory; no partial deployment on error.
-    stamp=hashlib.sha256(products+uses).hexdigest()[:16]
+    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47').hexdigest()[:16]
     version_dir='v-'+version+'-'+stamp
     target=out/version_dir;target.mkdir(exist_ok=True)
     details=target/'usos';details.mkdir(exist_ok=True)
@@ -57,18 +112,24 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000):
         k=norm(r['registration']);r['usesPath']=version_dir+'/usos/'+k+'.json' if k in grouped else '';r['usesCount']=len(grouped.get(k,[]))
     dump(target/'productos.json',records)
     manifest={'schema':1,'version':version,'generatedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'productCount':len(records),'useCount':len(uu),'productsPath':version_dir+'/productos.json','source':MAPA,'copySource':BASE,'sha256Products':hashlib.sha256(products).hexdigest(),'sha256Uses':hashlib.sha256(uses).hexdigest()}
+    if alias_pdf is not None:
+        manifest.update(aliasCount=len(aliases),aliasMatchedCount=sum(norm(a['registration']) in ids for a in aliases),aliasVersion=alias_version,aliasSource=ALIAS_URL,sha256Aliases=hashlib.sha256(alias_pdf).hexdigest())
+        dump(target/'denominaciones.json',aliases)
+        (target/'denominaciones.pdf').write_bytes(alias_pdf)
     tmp=out/'catalog.tmp';dump(tmp,manifest);tmp.replace(out/'catalog.json')
     (out/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Catálogo AGROVINADEROS</title><p>Datos MAPA, copia Nuvola Studio. <a href="catalog.json">Catálogo técnico</a>. La etiqueta oficial es la referencia legal.</p>',encoding='utf-8')
     print('Catálogo preparado:',version,len(records),len(uu))
     return manifest
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('--out',default='site');p.add_argument('--local',help='Carpeta con productos.csv, usos.csv y SHA256SUMS');a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--out',default='site');p.add_argument('--local',help='Carpeta con productos.csv, usos.csv, SHA256SUMS y dc_web.pdf');a=p.parse_args()
     if a.local:
         d=pathlib.Path(a.local);read=lambda name:(d/name).read_bytes()
     else: read=fetch
     # Checks before and after downloads prevent a mixed snapshot if source updates mid-run.
     first=read('SHA256SUMS');products=read('productos.csv');uses=read('usos.csv');last=read('SHA256SUMS')
     if first!=last: raise ValueError('La versión cambió durante la descarga. Reintenta.')
-    build(products,uses,first.decode(),a.out)
+    alias_pdf=(d/'dc_web.pdf').read_bytes() if a.local else fetch_aliases()
+    build(products,uses,first.decode(),a.out,alias_pdf=alias_pdf)
 if __name__=='__main__':main()
+
