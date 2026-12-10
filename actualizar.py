@@ -32,7 +32,12 @@ def verify(data,checks,name):
     if not m or hashlib.sha256(data).hexdigest()!=m.group(1).lower(): raise ValueError('SHA-256 incorrecto: '+name)
 ALIAS_URL='https://www.mapa.gob.es/dam/mapa/contenido/agricultura/temas/sanidad-vegetal/medios-de-defensa-fitosanitaria/registro-productos-fitosanitarios/dc_web.pdf'
 def iso_date(s):
-    return datetime.datetime.strptime(s.strip(),'%d/%m/%Y').date().isoformat()
+    s = s.strip()
+    if re.fullmatch(r'\d{4}/\d{4}', s):
+        original = s
+        s = s[:2] + '/' + s[2:]
+        print(f'Fecha normalizada: {original} -> {s}')
+    return datetime.datetime.strptime(s, '%d/%m/%Y').date().isoformat()
 def parse_alias_pdf(data,min_rows=1000):
     import pdfplumber
     if not data.startswith(b'%PDF'): raise ValueError('MAPA no devolvió un PDF')
