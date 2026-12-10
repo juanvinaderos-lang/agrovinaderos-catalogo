@@ -1,0 +1,47 @@
+AGROVINADEROS - CATÁLOGO SEMANAL MAPA (V4.6)
+
+Este directorio es un proyecto independiente: NO subas la aplicación completa,
+la base de datos de tu explotación, copias de seguridad ni claves a GitHub.
+Solo contiene un script para recopilar datos públicos y su workflow.
+
+1. Crea un repositorio público gratuito en GitHub llamado catalogo-mapa.
+2. Sube el CONTENIDO de esta carpeta, en la rama main (incluida .github/workflows/catalogo.yml).
+   Si lo haces desde el navegador y no aparecen archivos ocultos, crea el workflow
+   con ese nombre y pega el contenido. Sube actualizar.py y este LEEME.txt a la raíz.
+3. Settings > Pages > Build and deployment > Source: GitHub Actions.
+4. Actions > Actualizar catálogo MAPA > Run workflow > main. Autoriza Actions si procede.
+5. Comprueba que la ejecución termina correctamente. En Settings > Pages copia la URL
+   publicada y añade catalog.json al final (sin parámetros):
+   https://TU-USUARIO.github.io/catalogo-mapa/catalog.json
+   Este es un EJEMPLO, no un enlace real preconfigurado.
+6. Abre esa URL y comprueba que muestra versión, productCount y useCount.
+7. En AGROVINADEROS > Productos y almacén > añadir Fitosanitarios > Configuración del
+   catálogo semanal: pega la URL y pulsa Guardar conexión. Para que todos los dispositivos
+   la tengan preconfigurada, antes de desplegar Hosting edita public/catalog-source46.json
+   de la aplicación con {"manifestUrl":"LA-URL-REAL"}. La URL local guardada tiene prioridad.
+
+El workflow está previsto para lunes a las 06:00 hora de Madrid; puede retrasarse.
+El catálogo publicado solo cambia si se descargan y validan todos los archivos.
+Los registros del cuaderno y Firebase no se tocan. GitHub Pages es el alojamiento de
+este catálogo público; Firebase sigue alojando la aplicación. No se requieren claves API,
+ni credenciales Firebase en el repositorio. Usa las cuotas gratuitas y comprueba sus límites.
+GitHub puede desactivar los cron en repositorios públicos inactivos durante 60 días.
+El workflow registra cambios reales de versión en el repositorio; revisa Actions si deja
+ de actualizarse y vuelve a activarlo si fuera necesario. No se ha activado ningún repositorio aquí.
+
+Fuente: Registro oficial de Productos Fitosanitarios del MAPA, copia Nuvola Studio
+https://fito.nuvolastudiogroup.com/datos/ (CSV y SHA256SUMS).
+La referencia jurídica es la etiqueta y el registro oficial. La copia no es oficial.
+No se normalizan dosis ni se infiere autorización de tratamiento. No se deduplican estados
+contradictorios. La ficha y los usos originales se consultan y revisan.
+
+Alternativa inicial sin GitHub (requiere Python 3 e Internet): desde la carpeta de la app:
+  python catalogo-semanal/actualizar.py --out public/catalogo-mapa
+Si falla la descarga, descarga productos.csv, usos.csv y SHA256SUMS de la misma versión
+ y guárdalos en una carpeta llamada descargas; ejecuta:
+  python catalogo-semanal/actualizar.py --local descargas --out public/catalogo-mapa
+Después publica Hosting. Esta copia local NO se actualiza sola; para eso utiliza GitHub.
+
+El script ha sido probado con datos ficticios. El entorno de preparación no permite
+ descargar los CSV reales: el primer Run workflow es la prueba de integración necesaria.
+Si cambian los encabezados o las huellas, la actualización falla sin publicar datos parciales.
