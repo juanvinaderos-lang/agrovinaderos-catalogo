@@ -39,14 +39,25 @@ def iso_date(s):
         print(f'Fecha normalizada: {original} -> {s}')
     return datetime.datetime.strptime(s, '%d/%m/%Y').date().isoformat()
 def parse_alias_pdf(data,min_rows=1000,diagnostics=None):
+    """Publish only identifiable denominations; keep ambiguous fragments for review.
+
+    Never carry registration numbers, names, dates or notes from adjacent rows.
+    Any unassignable regulatory note, anomalous layout, or material loss blocks
+    publication. A small number of incomplete identity rows may be quarantined.
+    """
     import pdfplumber
     if not data.startswith(b'%PDF'): raise ValueError('MAPA no devolvió un PDF')
-    rows=[]; dates=set(); errors=[]; fragments=0
+    rows=[]; dates=set(); errors=[]; quarantined=[]; observed_names=set()
     if diagnostics is None: diagnostics=[]
     def issue(kind,page,cells,**extra):
-        item=dict(kind=kind,page=page,cells=cells,**extra)
+        item=dict(kind=kind,page=page,cells=list(cells),**extra)
         diagnostics.append(item)
         print(f'AVISO {kind}, página {page}: {cells}',flush=True)
+    def quarantine(page,cells,reason):
+        item=dict(page=page,cells=list(cells),reason=reason)
+        quarantined.append(item)
+        if cells[3]: observed_names.add(norm(cells[3]))
+        issue('quarantinedAliasRow',page,cells,reason=reason)
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page in pdf.pages:
             count=0
@@ -55,29 +66,30 @@ def parse_alias_pdf(data,min_rows=1000,diagnostics=None):
                     cells=[' '.join((v or '').split()) for v in cells]
                     if not any(cells): continue
                     if len(cells)!=6:
-                        if any(re.fullmatch(r'(?:ES-)?\d{4,6}',v,re.I) for v in cells):
-                            errors.append(f'Página {page.page_number}: fila irregular con registro: {cells}')
+                        # Do not silently drop nonempty tables of unexpected shape.
+                        errors.append(f'Página {page.page_number}: estructura de fila inesperada: {cells}')
                         continue
                     reg,ref,company,name,accepted,notes=cells
                     if 'registro' in norm(reg) and 'denominacion' in norm(name):
                         d=re.search(r'\d{2}/\d{2}/\d{4}',name)
                         if d: dates.add(iso_date(d.group()))
                         continue
-                    # PDF row fragments may contain a company, a date, or both.
-                    # No registration, reference, denomination or regulatory notes:
-                    # do not invent a link to a product. Preserve the raw fragment.
-                    if not any([reg,ref,name,notes]) and (company or accepted):
-                        try: date=iso_date(accepted) if accepted else ''
-                        except ValueError:
-                            errors.append(f'Página {page.page_number}: fecha aislada no reconocida: {cells}')
+                    valid_reg=bool(re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I))
+                    # A nonempty but malformed registration can signal a changed layout.
+                    if reg and not valid_reg:
+                        errors.append(f'Página {page.page_number}: registro inesperado: {cells}')
+                        continue
+                    if not valid_reg or not all([ref,company,name]):
+                        if notes:
+                            errors.append(f'Página {page.page_number}: notas regulatorias sin identidad inequívoca: {cells}')
                             continue
-                        fragments+=1
-                        issue('unassignedRowFragment',page.page_number,cells,date=date)
+                        try: d=iso_date(accepted) if accepted else ''
+                        except ValueError:
+                            errors.append(f'Página {page.page_number}: fecha de fragmento no reconocida: {cells}')
+                            continue
+                        quarantine(page.page_number,cells,'Identidad incompleta: no se vincula a ningún registro ni se publica como denominación válida.')
+                        if d: diagnostics[-1]['date']=d
                         continue
-                    if not re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I) or not all([ref,company,name]):
-                        errors.append(f'Página {page.page_number}: fila no reconocida: {cells}')
-                        continue
-                    # Do not silently drop restrictions or guess missing dates.
                     if not accepted:
                         issue('missingAcceptanceDate',page.page_number,cells,registration=reg,name=name)
                     try:
@@ -89,17 +101,28 @@ def parse_alias_pdf(data,min_rows=1000,diagnostics=None):
                         errors.append(f'Página {page.page_number}: fecha inválida: {cells} ({exc})')
                         continue
                     rows.append(row);count+=1
-            if not count: errors.append(f'No se extrajeron denominaciones de página {page.page_number}')
-    print(f'Revisión PDF: {len(rows)} denominaciones, {fragments} fragmentos sin identificar, {len(errors)} incidencias bloqueantes.',flush=True)
-    # Scan all pages before failing, so every new layout problem is visible in one run.
+            if not count: errors.append(f'No se extrajeron denominaciones identificables de página {page.page_number}')
+    # An ambiguous occurrence of a commercial name must not be masked by a
+    # separate complete occurrence (possibly a different registration or date).
+    verified=[]
+    for r in rows:
+        if norm(r['name']) in observed_names:
+            issue('aliasWithAmbiguousOccurrence',r['page'],[r['registration'],r['referenceName'],r['company'],r['name'],r['accepted'],r['notes']],reason='Otra fila incompleta contiene la misma denominación; revisar PDF oficial.')
+        else: verified.append(r)
+    omitted=len(quarantined)+len(rows)-len(verified)
+    print(f'Revisión PDF: {len(verified)} denominaciones identificables, {omitted} filas en revisión, {len(errors)} incidencias bloqueantes.',flush=True)
     if errors:
         for error in errors: print('ERROR:',error,flush=True)
         raise ValueError(f'PDF con {len(errors)} incidencias bloqueantes. No se publica un catálogo dudoso; consultar los errores anteriores.')
-    if len(rows)<min_rows or len(dates)!=1: raise ValueError('Listado de denominaciones incompleto o fecha ambigua')
-    if fragments>max(5,len(rows)//50): raise ValueError('Demasiados fragmentos de filas sin identificar; revisar estructura del PDF')
+    if len(verified)<min_rows or len(dates)!=1: raise ValueError('Listado de denominaciones incompleto o fecha ambigua')
+    # A limited set of damaged rows can be isolated without stopping updates of
+    # the main CSV register. Widespread damage still stops the entire deployment.
+    if omitted>min(60,max(5,int((len(rows)+len(quarantined))*0.03))):
+        raise ValueError('Demasiadas denominaciones en revisión (> límite del 3%, con margen mínimo de 5 y máximo de 60); revisar estructura del PDF')
     version=dates.pop()
     if any(r['accepted'] and r['accepted']>version for r in rows) or any(d.get('date','')>version for d in diagnostics): raise ValueError('Aceptación posterior a la versión del PDF')
-    return version,rows
+    if omitted: print('AVISO: listado de denominaciones PARCIAL. Consultar denominaciones-avisos.json y el PDF oficial; no se han reconstruido identidades.',flush=True)
+    return version,verified
 
 def fetch_aliases():
     req=urllib.request.Request(ALIAS_URL,headers={'User-Agent':'AGROVINADEROS-Catalogo/4.7','Accept':'application/pdf'})
@@ -139,7 +162,7 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
             records.append(dict(name=first['referenceName'],registration=first['registration'],authorizationStatus='Sin ficha de referencia en la copia',commonNames=entries,commonNamesDate=alias_version,sourceDate=alias_version,sourceUrl=ALIAS_URL,raw={'aviso':'Denominación sin ficha de referencia en la copia; consultar MAPA'}))
     out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
     # One immutable, version-specific directory; no partial deployment on error.
-    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-row-fragments-3').hexdigest()[:16]
+    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-quarantine-4').hexdigest()[:16]
     version_dir='v-'+version+'-'+stamp
     target=out/version_dir;target.mkdir(exist_ok=True)
     details=target/'usos';details.mkdir(exist_ok=True)
@@ -152,11 +175,15 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
     if alias_pdf is not None:
         manifest.update(aliasCount=len(aliases),aliasMatchedCount=sum(norm(a['registration']) in ids for a in aliases),aliasVersion=alias_version,aliasSource=ALIAS_URL,sha256Aliases=hashlib.sha256(alias_pdf).hexdigest())
         dump(target/'denominaciones.json',aliases)
-        manifest.update(aliasWarningCount=len(alias_diagnostics),aliasWarningsPath=version_dir+'/denominaciones-avisos.json')
+        alias_quarantined=sum(d['kind'] in ('quarantinedAliasRow','aliasWithAmbiguousOccurrence') for d in alias_diagnostics)
+        manifest.update(aliasWarningCount=len(alias_diagnostics),aliasWarningsPath=version_dir+'/denominaciones-avisos.json',aliasQuarantinedCount=alias_quarantined,aliasCoverage='partial' if alias_quarantined else 'identifiedRows',aliasPdfPath=version_dir+'/denominaciones.pdf')
         dump(target/'denominaciones-avisos.json',alias_diagnostics)
         (target/'denominaciones.pdf').write_bytes(alias_pdf)
     tmp=out/'catalog.tmp';dump(tmp,manifest);tmp.replace(out/'catalog.json')
-    (out/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Catálogo AGROVINADEROS</title><p>Datos MAPA, copia Nuvola Studio. <a href="catalog.json">Catálogo técnico</a>. La etiqueta oficial es la referencia legal.</p>',encoding='utf-8')
+    warning_html=''
+    if alias_pdf is not None and alias_quarantined:
+        warning_html=f'<p><strong>Listado de denominaciones parcial:</strong> {alias_quarantined} filas pendientes de revisión. <a href="{version_dir}/denominaciones-avisos.json">Consultar incidencias</a>. <a href="{version_dir}/denominaciones.pdf">PDF original</a>. No interpretar ausencias como falta de autorización.</p>'
+    (out/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Catálogo AGROVINADEROS</title><p>Datos MAPA, copia Nuvola Studio. <a href="catalog.json">Catálogo técnico</a>. La etiqueta oficial es la referencia legal.</p>'+warning_html,encoding='utf-8')
     print('Catálogo preparado:',version,len(records),len(uu))
     return manifest
 
