@@ -38,10 +38,11 @@ def iso_date(s):
         s = s[:2] + '/' + s[2:]
         print(f'Fecha normalizada: {original} -> {s}')
     return datetime.datetime.strptime(s, '%d/%m/%Y').date().isoformat()
-def parse_alias_pdf(data,min_rows=1000):
+def parse_alias_pdf(data,min_rows=1000,diagnostics=None):
     import pdfplumber
     if not data.startswith(b'%PDF'): raise ValueError('MAPA no devolvió un PDF')
     rows=[]; dates=set()
+    if diagnostics is None: diagnostics=[]
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page in pdf.pages:
             tables=page.extract_tables()
@@ -58,10 +59,19 @@ def parse_alias_pdf(data,min_rows=1000):
                         if d: dates.add(iso_date(d.group()))
                         continue
                     if not any(cells): continue
+                    # The PDF can split a table cell across pages. A date without any
+                    # product identity cannot safely be attached to a preceding row.
+                    # Preserve it in a separate audit file, never in authorization data.
+                    if not any([reg,ref,company,name,notes]) and accepted:
+                        date=iso_date(accepted)
+                        diagnostics.append(dict(kind='unassignedAcceptanceDate',page=page.page_number,cells=cells,date=date))
+                        print(f'AVISO: fecha de aceptación sin producto identificable, página {page.page_number}: {accepted}. No se asigna a ningún producto.')
+                        continue
                     if not re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I) or not all([ref,company,name]): raise ValueError(f'Fila de denominación no reconocida, página {page.page_number}: {cells}')
                     # A blank acceptance date must not be invented or treated as authorization.
                     if not accepted:
                         print(f'AVISO: fecha de aceptación no disponible, página {page.page_number}: {reg} / {name}')
+                        diagnostics.append(dict(kind='missingAcceptanceDate',page=page.page_number,registration=reg,name=name,cells=cells))
                     row=dict(registration=reg,referenceName=ref,company=company,name=name,accepted=iso_date(accepted) if accepted else '',notes=notes,page=page.page_number)
                     for key,pattern in [('saleUntil',r'P\s*V/D\s*:\s*(\d{2}/\d{2}/\d{4})'),('useUntil',r'P\s*U/A/E\s*:\s*(\d{2}/\d{2}/\d{4})')]:
                         match=re.search(pattern,notes,re.I)
@@ -70,7 +80,7 @@ def parse_alias_pdf(data,min_rows=1000):
             if not count: raise ValueError(f'No se extrajeron denominaciones de página {page.page_number}')
     if len(rows)<min_rows or len(dates)!=1: raise ValueError('Listado de denominaciones incompleto o fecha ambigua')
     version=dates.pop()
-    if any(r['accepted'] and r['accepted']>version for r in rows): raise ValueError('Aceptación posterior a la versión del PDF')
+    if any(r['accepted'] and r['accepted']>version for r in rows) or any(d.get('date','')>version for d in diagnostics): raise ValueError('Aceptación posterior a la versión del PDF')
     return version,rows
 
 def fetch_aliases():
@@ -88,7 +98,8 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
     if len(pp)<min_products or len(uu)<min_uses: raise ValueError('Catálogo incompleto: '+str((len(pp),len(uu))))
     records=[make_product(r,version) for r in pp]
     if any(not r.get('name') or not r.get('registration') for r in records): raise ValueError('Faltan nombre/registro; revisar encabezados: '+str(list(pp[0])))
-    alias_version,aliases=parse_alias_pdf(alias_pdf,min_aliases) if alias_pdf is not None else ('',[])
+    alias_diagnostics=[]
+    alias_version,aliases=parse_alias_pdf(alias_pdf,min_aliases,alias_diagnostics) if alias_pdf is not None else ('',[])
     if alias_version and abs((datetime.date.fromisoformat(version)-datetime.date.fromisoformat(alias_version)).days)>14: raise ValueError('Fechas del PDF y registro demasiado alejadas')
     alias_map={}
     for a in aliases: alias_map.setdefault(norm(a['registration']),[]).append(a)
@@ -110,7 +121,7 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
             records.append(dict(name=first['referenceName'],registration=first['registration'],authorizationStatus='Sin ficha de referencia en la copia',commonNames=entries,commonNamesDate=alias_version,sourceDate=alias_version,sourceUrl=ALIAS_URL,raw={'aviso':'Denominación sin ficha de referencia en la copia; consultar MAPA'}))
     out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
     # One immutable, version-specific directory; no partial deployment on error.
-    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-missing-acceptance-1').hexdigest()[:16]
+    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-unassigned-acceptance-2').hexdigest()[:16]
     version_dir='v-'+version+'-'+stamp
     target=out/version_dir;target.mkdir(exist_ok=True)
     details=target/'usos';details.mkdir(exist_ok=True)
@@ -123,6 +134,8 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
     if alias_pdf is not None:
         manifest.update(aliasCount=len(aliases),aliasMatchedCount=sum(norm(a['registration']) in ids for a in aliases),aliasVersion=alias_version,aliasSource=ALIAS_URL,sha256Aliases=hashlib.sha256(alias_pdf).hexdigest())
         dump(target/'denominaciones.json',aliases)
+        manifest.update(aliasWarningCount=len(alias_diagnostics),aliasWarningsPath=version_dir+'/denominaciones-avisos.json')
+        dump(target/'denominaciones-avisos.json',alias_diagnostics)
         (target/'denominaciones.pdf').write_bytes(alias_pdf)
     tmp=out/'catalog.tmp';dump(tmp,manifest);tmp.replace(out/'catalog.json')
     (out/'index.html').write_text('<!doctype html><meta charset="utf-8"><title>Catálogo AGROVINADEROS</title><p>Datos MAPA, copia Nuvola Studio. <a href="catalog.json">Catálogo técnico</a>. La etiqueta oficial es la referencia legal.</p>',encoding='utf-8')
