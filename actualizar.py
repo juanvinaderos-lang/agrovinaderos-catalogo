@@ -41,44 +41,62 @@ def iso_date(s):
 def parse_alias_pdf(data,min_rows=1000,diagnostics=None):
     import pdfplumber
     if not data.startswith(b'%PDF'): raise ValueError('MAPA no devolvió un PDF')
-    rows=[]; dates=set()
+    rows=[]; dates=set(); errors=[]; fragments=0
     if diagnostics is None: diagnostics=[]
+    def issue(kind,page,cells,**extra):
+        item=dict(kind=kind,page=page,cells=cells,**extra)
+        diagnostics.append(item)
+        print(f'AVISO {kind}, página {page}: {cells}',flush=True)
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for page in pdf.pages:
-            tables=page.extract_tables()
             count=0
-            for table in tables:
+            for table in page.extract_tables():
                 for cells in table:
                     cells=[' '.join((v or '').split()) for v in cells]
+                    if not any(cells): continue
                     if len(cells)!=6:
-                        if any(re.fullmatch(r'(?:ES-)?\d{4,6}',v,re.I) for v in cells): raise ValueError('Fila de denominaciones irregular')
+                        if any(re.fullmatch(r'(?:ES-)?\d{4,6}',v,re.I) for v in cells):
+                            errors.append(f'Página {page.page_number}: fila irregular con registro: {cells}')
                         continue
                     reg,ref,company,name,accepted,notes=cells
                     if 'registro' in norm(reg) and 'denominacion' in norm(name):
                         d=re.search(r'\d{2}/\d{2}/\d{4}',name)
                         if d: dates.add(iso_date(d.group()))
                         continue
-                    if not any(cells): continue
-                    # The PDF can split a table cell across pages. A date without any
-                    # product identity cannot safely be attached to a preceding row.
-                    # Preserve it in a separate audit file, never in authorization data.
-                    if not any([reg,ref,company,name,notes]) and accepted:
-                        date=iso_date(accepted)
-                        diagnostics.append(dict(kind='unassignedAcceptanceDate',page=page.page_number,cells=cells,date=date))
-                        print(f'AVISO: fecha de aceptación sin producto identificable, página {page.page_number}: {accepted}. No se asigna a ningún producto.')
+                    # PDF row fragments may contain a company, a date, or both.
+                    # No registration, reference, denomination or regulatory notes:
+                    # do not invent a link to a product. Preserve the raw fragment.
+                    if not any([reg,ref,name,notes]) and (company or accepted):
+                        try: date=iso_date(accepted) if accepted else ''
+                        except ValueError:
+                            errors.append(f'Página {page.page_number}: fecha aislada no reconocida: {cells}')
+                            continue
+                        fragments+=1
+                        issue('unassignedRowFragment',page.page_number,cells,date=date)
                         continue
-                    if not re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I) or not all([ref,company,name]): raise ValueError(f'Fila de denominación no reconocida, página {page.page_number}: {cells}')
-                    # A blank acceptance date must not be invented or treated as authorization.
+                    if not re.fullmatch(r'(?:ES-)?\d{4,6}',reg,re.I) or not all([ref,company,name]):
+                        errors.append(f'Página {page.page_number}: fila no reconocida: {cells}')
+                        continue
+                    # Do not silently drop restrictions or guess missing dates.
                     if not accepted:
-                        print(f'AVISO: fecha de aceptación no disponible, página {page.page_number}: {reg} / {name}')
-                        diagnostics.append(dict(kind='missingAcceptanceDate',page=page.page_number,registration=reg,name=name,cells=cells))
-                    row=dict(registration=reg,referenceName=ref,company=company,name=name,accepted=iso_date(accepted) if accepted else '',notes=notes,page=page.page_number)
-                    for key,pattern in [('saleUntil',r'P\s*V/D\s*:\s*(\d{2}/\d{2}/\d{4})'),('useUntil',r'P\s*U/A/E\s*:\s*(\d{2}/\d{2}/\d{4})')]:
-                        match=re.search(pattern,notes,re.I)
-                        if match: row[key]=iso_date(match.group(1))
+                        issue('missingAcceptanceDate',page.page_number,cells,registration=reg,name=name)
+                    try:
+                        row=dict(registration=reg,referenceName=ref,company=company,name=name,accepted=iso_date(accepted) if accepted else '',notes=notes,page=page.page_number)
+                        for key,pattern in [('saleUntil',r'P\s*V/D\s*:\s*(\d{2}/\d{2}/\d{4})'),('useUntil',r'P\s*U/A/E\s*:\s*(\d{2}/\d{2}/\d{4})')]:
+                            match=re.search(pattern,notes,re.I)
+                            if match: row[key]=iso_date(match.group(1))
+                    except ValueError as exc:
+                        errors.append(f'Página {page.page_number}: fecha inválida: {cells} ({exc})')
+                        continue
                     rows.append(row);count+=1
-            if not count: raise ValueError(f'No se extrajeron denominaciones de página {page.page_number}')
+            if not count: errors.append(f'No se extrajeron denominaciones de página {page.page_number}')
+    print(f'Revisión PDF: {len(rows)} denominaciones, {fragments} fragmentos sin identificar, {len(errors)} incidencias bloqueantes.',flush=True)
+    # Scan all pages before failing, so every new layout problem is visible in one run.
+    if errors:
+        for error in errors: print('ERROR:',error,flush=True)
+        raise ValueError(f'PDF con {len(errors)} incidencias bloqueantes. No se publica un catálogo dudoso; consultar los errores anteriores.')
     if len(rows)<min_rows or len(dates)!=1: raise ValueError('Listado de denominaciones incompleto o fecha ambigua')
+    if fragments>max(5,len(rows)//50): raise ValueError('Demasiados fragmentos de filas sin identificar; revisar estructura del PDF')
     version=dates.pop()
     if any(r['accepted'] and r['accepted']>version for r in rows) or any(d.get('date','')>version for d in diagnostics): raise ValueError('Aceptación posterior a la versión del PDF')
     return version,rows
@@ -121,7 +139,7 @@ def build(products,uses,checks,out,min_products=1000,min_uses=10000,alias_pdf=No
             records.append(dict(name=first['referenceName'],registration=first['registration'],authorizationStatus='Sin ficha de referencia en la copia',commonNames=entries,commonNamesDate=alias_version,sourceDate=alias_version,sourceUrl=ALIAS_URL,raw={'aviso':'Denominación sin ficha de referencia en la copia; consultar MAPA'}))
     out=pathlib.Path(out);out.mkdir(parents=True,exist_ok=True)
     # One immutable, version-specific directory; no partial deployment on error.
-    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-unassigned-acceptance-2').hexdigest()[:16]
+    stamp=hashlib.sha256(products+uses+(alias_pdf or b'')+b'v47-row-fragments-3').hexdigest()[:16]
     version_dir='v-'+version+'-'+stamp
     target=out/version_dir;target.mkdir(exist_ok=True)
     details=target/'usos';details.mkdir(exist_ok=True)
